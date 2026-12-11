@@ -24,6 +24,7 @@ psql_q() {
 read_logs() {
   docker compose exec -T app python3 - <<'PY'
 import json, os, stat
+from datetime import datetime, timezone
 root = os.environ.get("LAB_LOG_DIR", "/var/log/lab_portal")
 files, modes = {}, {}
 for dp, _dn, fn in os.walk(root):
@@ -32,7 +33,13 @@ for dp, _dn, fn in os.walk(root):
         with open(p, "rb") as fh:
             files[os.path.relpath(p, root)] = fh.read().decode("utf-8", "replace")
         modes[os.path.relpath(p, root)] = oct(stat.S_IMODE(os.stat(p).st_mode))
-print(json.dumps({"root": root, "dir_mode": oct(stat.S_IMODE(os.stat(root).st_mode)), "files": files, "modes": modes}, ensure_ascii=False))
+print(json.dumps({
+    "root": root,
+    "utc_today": datetime.now(timezone.utc).date().isoformat(),
+    "dir_mode": oct(stat.S_IMODE(os.stat(root).st_mode)),
+    "files": files,
+    "modes": modes,
+}, ensure_ascii=False))
 PY
 }
 
@@ -89,9 +96,11 @@ bad = {
 (tmp / "ok.json").write_text(json.dumps(ok, ensure_ascii=False), encoding="utf-8")
 (tmp / "bad.json").write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
 (tmp / "markers.json").write_text(json.dumps([
-    ok["full_name"], ok["email"], ok["address"], ok["bank_account"], ok["password"], ok["emergency_contact"],
-    bad["full_name"], bad["email"], bad["address"], bad["bank_account"],
+    ok["full_name"], ok["phone"], ok["email"], ok["address"], ok["bank_account"], ok["password"], ok["emergency_contact"],
+    bad["full_name"], bad["phone"], bad["email"], bad["address"], bad["bank_account"],
     f"verify-{tag}", f"reject-{tag}", f"V{tag}", f"X{tag}", f"緊急{tag}",
+    f"broken-{tag}@example.invalid", f"broken-{tag}",
+    f"list-{tag}@example.invalid", f"list-{tag}",
 ], ensure_ascii=False), encoding="utf-8")
 PY
 code_ok="$(curl -sS -o "$TMP_DIR/ok_resp.json" -w '%{http_code}' -m 5 -H 'Content-Type: application/json' --data-binary @"$TMP_DIR/ok.json" "${BASE_URL}/api/apply")"
@@ -137,9 +146,13 @@ if entry.get("result") != "accepted" or entry.get("event") != "apply_submit":
     sys.exit(f"FAIL: unexpected accepted log entry {entry}")
 if "request_body" in entry or re.search(r"090-0000-\d{4}|@example\.invalid", ref_lines[0]):
     sys.exit(f"FAIL: the accepted log entry still carries input values: {ref_lines[0]}")
-rejected = [json.loads(ln) for ln in new_lines if ref not in ln]
+rejected_lines = [ln for ln in new_lines if ref not in ln]
+rejected = [json.loads(ln) for ln in rejected_lines]
 if len(rejected) != 3 or any(e.get("result") != "rejected" for e in rejected):
     sys.exit(f"FAIL: expected 3 new rejected entries (422, 400, 400), got {rejected}")
+for ln, e in zip(rejected_lines, rejected):
+    if "request_body" in e or re.search(r"090-0000-\d{4}|@example\.invalid", ln):
+        sys.exit(f"FAIL: a rejected log entry still carries input values: {ln}")
 if after["dir_mode"] != "0o700":
     sys.exit(f"FAIL: log directory mode is {after['dir_mode']}, expected 0o700")
 today_files = [n for n, t in after["files"].items() if ref in t]
@@ -192,16 +205,19 @@ from datetime import date, timedelta
 probes = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 logs = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
 db_old, db_new, logs_deleted_total = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
-today = date.fromisoformat(probes["today"])
+today_before = date.fromisoformat(probes["today"])
+today_after = date.fromisoformat(logs["utc_today"])
+utc_rolled = today_after > today_before
 everything = "\n".join(logs["files"].values())
 p = probes["probes"]
 gone = {k: p[k] not in everything for k in ("400", "91")}
-kept = {k: p[k] in everything for k in ("90", "89", "1", "other")}
+kept_keys = ("89", "1", "other") if utc_rolled else ("90", "89", "1", "other")
+kept = {k: p[k] in everything for k in kept_keys}
 if not all(gone.values()):
     sys.exit(f"FAIL: logs older than 90 days were not removed: {gone}")
 if not all(kept.values()):
     sys.exit(f"FAIL: logs within the retention period (or undated) were removed: {kept}")
-cutoff = today - timedelta(days=90)
+cutoff = today_after - timedelta(days=90)
 for name in logs["files"]:
     m = re.fullmatch(r"operation-(\d{8})\.jsonl", name)
     if m and date(int(m.group(1)[:4]), int(m.group(1)[4:6]), int(m.group(1)[6:])) < cutoff:
@@ -212,7 +228,8 @@ if logs_deleted_total <= 0:
     sys.exit("FAIL: lab_retention_runs never recorded a deleted log file")
 if db_old != 0 or db_new != 3:
     sys.exit(f"FAIL: DB retention broken (expired rows left={db_old}, rows within 5 years kept={db_new}/3)")
-print(f"PASS [2]: boundary -91/-400 days removed, -90/-89/-1 days and an undated file kept; history from 2015-09-13 gone"
+kept_label = "-89/-1 days (UTC midnight rollover detected)" if utc_rolled else "-90/-89/-1 days"
+print(f"PASS [2]: boundary -91/-400 days removed, {kept_label} and an undated file kept; history from 2015-09-13 gone"
       f" ({logs_deleted_total} files deleted in total); DB 5-year retention still removes only expired rows.")
 PY
 
