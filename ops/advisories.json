@@ -1,0 +1,13 @@
+{
+  "note": "教材用に作った架空の脆弱性勧告。実在の製品・CVE とは関係ありません。",
+  "advisories": [
+    {
+      "id": "LAB-ADV-2026-001",
+      "component": "lab_srvadmin",
+      "affected": ">=1.0.0,<1.2.3",
+      "fixed_in": "1.2.3",
+      "severity": "critical",
+      "summary": "保守用に残っていたデバッグ用ヘッダー（X-Admin-Debug）を付けると、管理 API の認証が飛ばされる。"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "note": "教材用の部品台帳。版は台帳に書かず、source に置かれた実物の __version__ を読む（自己申告と実物の食い違いを防ぐため）。",
+  "components": [
+    {
+      "name": "lab_srvadmin",
+      "source": "app/vendor/lab_srvadmin/__init__.py",
+      "purpose": "サーバー管理用の管理 API（操作ログ・登録者一覧の閲覧）",
+      "owner": "lab-ops"
+    }
+  ]
+}
