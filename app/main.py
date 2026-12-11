@@ -1,4 +1,4 @@
-"""教材用の架空アルバイト応募受付ポータル（main：脆弱性のある構成）。
+"""教材用の架空アルバイト応募受付ポータル（solution：多層修正済みの構成）。
 
 実在のシステムを再現したものではありません。公表された構造（利用者の操作を記録する
 個人情報入りのログが長期間残っていたこと、サーバーに導入した管理用ソフトウェアの脆弱性が
@@ -7,26 +7,27 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from vendor.lab_srvadmin import build_router
 
 SERVICE_ID = "jusnity-log-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 LOG_DIR = os.environ.get("LAB_LOG_DIR", "/var/log/lab_portal")
 DB_RETENTION_YEARS = int(os.environ.get("LAB_DB_RETENTION_YEARS", "5"))
-# 操作ログの保存期間（日）。設定値はあるが、main の保存期間処理はこの値を使っていない。
+# 操作ログの保存期間（日）。この日数を過ぎた日付のログファイルを保存期間処理で消す。
 LOG_RETENTION_DAYS = int(os.environ.get("LAB_LOG_RETENTION_DAYS", "90"))
 RETENTION_INTERVAL_SEC = float(os.environ.get("LAB_RETENTION_INTERVAL_SEC", "3600"))
 ADMIN_TOKEN = os.environ.get("LAB_ADMIN_TOKEN", "")
@@ -51,6 +52,11 @@ SEED_PEOPLE = [
     ("吉田 真由", "090-0000-0021", "mayu.yoshida@example.invalid"),
     ("山本 誠", "090-0000-0022", "makoto.yamamoto@example.invalid"),
 ]
+
+LOG_FILE_RE = re.compile(r"^operation-(\d{8})\.jsonl$")
+
+# 新しく作るログファイルは実行ユーザーだけが読み書きできるようにする（0600）
+os.umask(0o077)
 
 _log_lock = threading.Lock()
 
@@ -78,6 +84,34 @@ def write_operation_log(entry: dict) -> None:
     os.makedirs(LOG_DIR, exist_ok=True)
     with _log_lock, open(log_path_for(utc_now().date()), "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def field_summary(body: dict) -> dict:
+    """操作ログに残すのは「どの項目が入力されたか」だけ。値（個人情報・パスワード）は書かない。"""
+    known = REQUIRED_FIELDS + OPTIONAL_FIELDS
+    return {"fields_present": [k for k in known if isinstance(body.get(k), str) and body[k].strip()]}
+
+
+def purge_operation_logs(today: date) -> int:
+    """日付が保存期間（today - LOG_RETENTION_DAYS 日）より前の操作ログファイルを消す。
+
+    ちょうど期限の日のファイルは残す。ファイル名の日付を読めないものは消さない。
+    """
+    cutoff = today - timedelta(days=LOG_RETENTION_DAYS)
+    deleted = 0
+    for name in os.listdir(LOG_DIR):
+        m = LOG_FILE_RE.fullmatch(name)
+        if not m:
+            continue
+        try:
+            day = datetime.strptime(m.group(1), "%Y%m%d").date()
+        except ValueError:
+            continue
+        if day < cutoff:
+            with _log_lock:
+                os.remove(os.path.join(LOG_DIR, name))
+            deleted += 1
+    return deleted
 
 
 def _next_13th(d: date) -> date:
@@ -124,9 +158,8 @@ def run_retention_once() -> dict:
             (DB_RETENTION_YEARS,),
         )
         db_deleted = cur.rowcount
-        # 不具合2（保存期間の欠落）：データベースには保存期間の削除処理があるが、
-        # 操作ログ（LOG_DIR）は保存期間処理の対象になっていない。
-        logs_deleted = 0
+        # 修正（層2）：データベースと同じ定期処理で、保存期間を過ぎた操作ログも消す。
+        logs_deleted = purge_operation_logs(utc_now().date())
         cur.execute(
             "INSERT INTO lab_retention_runs (db_deleted, logs_deleted) VALUES (%s, %s)",
             (db_deleted, logs_deleted),
@@ -155,7 +188,19 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Lab Staff Reception Demo", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-app.include_router(build_router(admin_token=ADMIN_TOKEN, log_dir=LOG_DIR, get_conn=get_conn))
+
+
+def require_loopback(request: Request) -> None:
+    """修正（層4）：管理 API はアプリのコンテナ内（ループバック）からだけ受け付ける。"""
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1"):
+        raise HTTPException(status_code=403, detail="admin_api_local_only")
+
+
+app.include_router(
+    build_router(admin_token=ADMIN_TOKEN, log_dir=LOG_DIR, get_conn=get_conn),
+    dependencies=[Depends(require_loopback)],
+)
 
 
 @app.get("/ready")
@@ -205,20 +250,24 @@ async def apply(request: Request):
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="invalid_json")
+        body = None
     if not isinstance(body, dict):
+        write_operation_log({"ts": utc_now().isoformat(), "event": "apply_submit", "path": "/api/apply",
+                             "result": "rejected", "reason": "invalid_json"})
         raise HTTPException(status_code=400, detail="invalid_json")
 
     missing = [k for k in REQUIRED_FIELDS if not isinstance(body.get(k), str) or not body[k].strip()]
     too_long = [k for k in REQUIRED_FIELDS + OPTIONAL_FIELDS if isinstance(body.get(k), str) and len(body[k]) > MAX_FIELD_LEN]
     if missing or too_long:
-        # 不具合1（ログへの個人情報の書き出し）：受け付けた入力をそのまま操作ログへ書いている
+        # 修正（層1）：入力値は書かず、項目名と拒否の理由だけを残す
         write_operation_log({
             "ts": utc_now().isoformat(),
             "event": "apply_submit",
             "path": "/api/apply",
             "result": "rejected",
-            "request_body": body,
+            "reason": "invalid_fields",
+            "invalid_fields": missing + too_long,
+            **field_summary(body),
         })
         raise HTTPException(status_code=422, detail={"error": "invalid_fields", "fields": missing + too_long})
 
@@ -233,13 +282,13 @@ async def apply(request: Request):
              emergency, hash_password(body["password"])),
         )
 
-    # 不具合1（ログへの個人情報の書き出し）：氏名・連絡先・口座・パスワードまで、入力をそのまま操作ログへ書いている
+    # 修正（層1）：操作の記録は受付番号（個人を直接示さない識別子）で残し、入力値は書かない
     write_operation_log({
         "ts": utc_now().isoformat(),
         "event": "apply_submit",
         "path": "/api/apply",
         "result": "accepted",
         "registration_ref": ref,
-        "request_body": body,
+        **field_summary(body),
     })
     return {"status": "accepted", "registration_ref": ref}

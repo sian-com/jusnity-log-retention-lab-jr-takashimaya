@@ -10,7 +10,7 @@ import secrets
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
-__version__ = "1.2.0"
+__version__ = "1.2.3"
 
 COMPONENT = "lab_srvadmin"
 LOG_NAME_RE = re.compile(r"^operation-\d{8}\.jsonl$")
@@ -18,10 +18,8 @@ LOG_NAME_RE = re.compile(r"^operation-\d{8}\.jsonl$")
 
 def build_router(*, admin_token: str, log_dir: str, get_conn) -> APIRouter:
     def require_admin(request: Request) -> None:
-        # 架空の勧告 LAB-ADV-2026-001：1.2.3 未満では、保守用に残っていたデバッグ用ヘッダーを付けると
-        # 管理 API の認証が飛ばされる。
-        if request.headers.get("x-admin-debug") == "1":
-            return
+        # 1.2.3：架空の勧告 LAB-ADV-2026-001 の修正版。デバッグ用ヘッダーによる認証の迂回を削除し、
+        # どの要求も管理トークンだけで判定する。
         auth = request.headers.get("authorization", "")
         if not admin_token or not secrets.compare_digest(auth.encode(), f"Bearer {admin_token}".encode()):
             raise HTTPException(status_code=401, detail="admin_auth_required")
